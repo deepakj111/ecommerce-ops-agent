@@ -96,8 +96,10 @@ not by the eval.
 | `other` | opinions, anything else | 7, or 8 with `wants_refund` |
 | `unclear` | the model cannot tell | escalates before policy runs |
 
-Rules 1 to 3 apply to every intent first; the column shows where a ticket goes after
-them. The list is a draft, fixed before the held-out labels are written.
+Rules 1 to 3 apply first to every intent except `unclear`; the column shows where a
+ticket goes after them, and anything the column does not cover (for example
+`not_received` on a delivered order) falls to rule 8. The list is a draft, fixed before
+the held-out labels are written.
 
 ### Refund policy
 
@@ -175,11 +177,11 @@ Approval and execution are separate transactions on purpose. Approve and reject 
 carry the parts the operator saw, as `(order_id, order_item_id, part)`; the endpoint
 returns 409 if they differ from the case's current proposal. Either one inserts an
 `ops.approvals` row (the decision and those parts) as `ops_operator`, with
-`ON CONFLICT (case_id) DO NOTHING`. If a decision is already stored, a request with the
-same decision returns the case as it stands and a different decision returns 409. The
-state machine, as `ops_agent`, then moves the case with a conditional update
-(`WHERE state = 'AWAITING_APPROVAL'`) and acts on the stored decision. Nothing executes
-that the operator did not see.
+`ON CONFLICT (case_id) DO NOTHING`. Once a decision is stored, a request is compared
+with it instead: the same decision and parts return the case as it stands, anything
+else returns 409. The state machine, as `ops_agent`, then moves the case with a
+conditional update (`WHERE state = 'AWAITING_APPROVAL'`) and acts on the stored
+decision. Nothing executes that the operator did not see.
 
 ## Guardrails
 
@@ -227,6 +229,8 @@ A `BEFORE INSERT` trigger runs for each row of `ops.refund_items`. It:
   makes two unrelated orders wait;
 - raises unless the transaction is `READ COMMITTED`, because the sums below must see
   refunds committed while it waited for the lock;
+- finds the case through the part's refund and raises if there is none, since a
+  `BEFORE` trigger runs before the foreign keys are checked;
 - checks that the case's customer owns the order (composite foreign keys already tie
   the part to its refund's order, and the refund to its case's order);
 - sets `NEW.amount` from `olist.order_items`, ignoring whatever the caller sent;
@@ -249,10 +253,10 @@ ops.cases         id, customer_unique_id, order_id -> olist.orders, ticket_text,
 ops.case_events   id, case_id -> cases, from_state, to_state, actor, payload jsonb,
                   model, prompt_version, policy_version,
                   input_tokens, output_tokens, latency_ms, created_at
-ops.refunds       id, case_id unique, order_id not null, rule, created_at
+ops.refunds       id, case_id not null unique, order_id not null, rule, created_at
                   foreign key (case_id, order_id) -> ops.cases (id, order_id)
                   unique (id, order_id)
-ops.refund_items  refund_id, order_id not null, order_item_id,
+ops.refund_items  refund_id not null, order_id not null, order_item_id,
                   part ('price' or 'freight'), amount numeric(12,2), set by the trigger
                   foreign key (refund_id, order_id) -> ops.refunds (id, order_id)
                   foreign key (order_id, order_item_id) -> olist.order_items
@@ -262,9 +266,10 @@ ops.approvals     case_id unique -> cases, decision ('approved' or 'rejected'),
 ops.escalations   id, case_id -> cases, reason, created_at
 ```
 
-Ids are identity columns. `order_id` is `not null` on refunds and refund items because
-a composite foreign key is skipped when any of its columns is null; `ops.cases.order_id`
-stays nullable for `NEEDS_INFO` cases, which never reach a refund. Source timestamps
+Ids are identity columns. Every column of the composite foreign keys on refunds and
+refund items is `not null`, because a composite foreign key is skipped when any of its
+columns is null; `ops.cases.order_id` stays nullable for `NEEDS_INFO` cases, which never
+reach a refund. Source timestamps
 stay naive `timestamp`; rows this system writes use `timestamptz`. The foreign key into
 `olist.order_items` means `olist` cannot be reloaded while refunds exist, which is
 intended.
@@ -277,7 +282,7 @@ intended.
 | `GET` | `/cases/{id}` | Customer (own case) or operator | Customers get state and reply; operators get the event history |
 | `GET` | `/cases?state=...` | Operator | Work queue, for example cases awaiting approval |
 | `POST` | `/cases/{id}/approve` | Operator | Approve the pending refund's parts as shown |
-| `POST` | `/cases/{id}/reject` | Operator | Reject it; the case escalates |
+| `POST` | `/cases/{id}/reject` | Operator | Reject the pending refund's parts as shown; the case escalates |
 | `GET` | `/health` | Anyone | Database reachable |
 
 Real authentication is out of scope. The customer is identified by a request header and
@@ -305,9 +310,9 @@ still enforced against those values, so the guardrails can be tested.
   including one for each rule and the precedence cases (canceled and not received,
   delivered with no date).
 - Grant tests connect as `ops_agent` and `ops_operator` and expect permission errors.
-- Constraint tests insert, as `ops_agent`, a refund or part with a null `order_id`, an
-  `order_id` other than its case's, and a part above what was paid, and expect each to
-  fail.
+- Constraint tests insert, as `ops_agent`, a refund with a null `case_id` or
+  `order_id`, a part with a null `refund_id` or `order_id`, an `order_id` other than its
+  case's, and a part above what was paid, and expect each to fail.
 - Race tests need two connections that both commit, so they run against a scratch
   database that is truncated afterwards. Transaction A inserts and holds the lock, B is
   shown to be waiting in `pg_locks`, A commits, and B fails. An insert under
