@@ -130,9 +130,9 @@ Rules are checked in this order; the first match wins.
    the affected items. This is loosely modeled on the 7-day withdrawal right in Brazil's
    consumer code (CDC, Art. 49), but it refunds without a return or evidence. That is
    the policy's main abuse risk, and the approval threshold is its only limit here.
-7. Reply only: `status_question`; `not_received` before the grace period ends (the reply
-   gives the estimated date); `delivered_late` or `other` when the customer does not ask
-   for money.
+7. Reply only: `status_question`; `not_received` on an order not yet delivered, before
+   the grace period ends (the reply gives the estimated date); `delivered_late` or
+   `other` when the customer does not ask for money.
 8. Anything else escalates.
 
 A refund from rules 4 to 6 waits for a human if the order's refunds including this one
@@ -174,14 +174,15 @@ of hitting a constraint. Unique-key and trigger errors are still caught by their
 SQLSTATE and mapped to `ESCALATED`; if one fires, it is a bug.
 
 Approval and execution are separate transactions on purpose. Approve and reject both
-carry the parts the operator saw, as `(order_id, order_item_id, part)`; the endpoint
-returns 409 if they differ from the case's current proposal. Either one inserts an
-`ops.approvals` row (the decision and those parts) as `ops_operator`, with
-`ON CONFLICT (case_id) DO NOTHING`. Once a decision is stored, a request is compared
-with it instead: the same decision and parts return the case as it stands, anything
-else returns 409. The state machine, as `ops_agent`, then moves the case with a
-conditional update (`WHERE state = 'AWAITING_APPROVAL'`) and acts on the stored
-decision. Nothing executes that the operator did not see.
+carry the parts the operator saw, as `(order_id, order_item_id, part)`. The endpoint
+returns 409 unless the case is `AWAITING_APPROVAL` and the parts equal its current
+proposal. Either one inserts an `ops.approvals` row (the decision and those parts) as
+`ops_operator`, with `ON CONFLICT (case_id) DO NOTHING`. Once a decision is stored, a
+request is compared with it instead, and anything other than the same decision and
+parts returns 409. In both cases the state machine, as `ops_agent`, then moves the case
+with a conditional update (`WHERE state = 'AWAITING_APPROVAL'`) and acts on the stored
+decision, so a repeat after a crash finishes the move and otherwise changes nothing.
+Nothing executes that the operator did not see.
 
 ## Guardrails
 
@@ -253,11 +254,11 @@ ops.cases         id, customer_unique_id, order_id -> olist.orders, ticket_text,
 ops.case_events   id, case_id -> cases, from_state, to_state, actor, payload jsonb,
                   model, prompt_version, policy_version,
                   input_tokens, output_tokens, latency_ms, created_at
-ops.refunds       id, case_id not null unique, order_id not null, rule, created_at
+ops.refunds       id, case_id unique, order_id, rule, created_at; all not null
                   foreign key (case_id, order_id) -> ops.cases (id, order_id)
                   unique (id, order_id)
-ops.refund_items  refund_id not null, order_id not null, order_item_id,
-                  part ('price' or 'freight'), amount numeric(12,2), set by the trigger
+ops.refund_items  refund_id, order_id, order_item_id, part ('price' or 'freight'),
+                  amount numeric(12,2) set by the trigger; all not null
                   foreign key (refund_id, order_id) -> ops.refunds (id, order_id)
                   foreign key (order_id, order_item_id) -> olist.order_items
                   unique (order_id, order_item_id, part)
@@ -266,13 +267,12 @@ ops.approvals     case_id unique -> cases, decision ('approved' or 'rejected'),
 ops.escalations   id, case_id -> cases, reason, created_at
 ```
 
-Ids are identity columns. Every column of the composite foreign keys on refunds and
-refund items is `not null`, because a composite foreign key is skipped when any of its
-columns is null; `ops.cases.order_id` stays nullable for `NEEDS_INFO` cases, which never
-reach a refund. Source timestamps
-stay naive `timestamp`; rows this system writes use `timestamptz`. The foreign key into
-`olist.order_items` means `olist` cannot be reloaded while refunds exist, which is
-intended.
+Ids are identity columns. Every column of refunds and refund items is `not null`: a
+composite foreign key is skipped when any of its columns is null, and a unique key
+treats nulls as distinct. `ops.cases.order_id` stays nullable for `NEEDS_INFO` cases,
+which never reach a refund. Source timestamps stay naive `timestamp`; rows this system
+writes use `timestamptz`. The foreign key into `olist.order_items` means `olist` cannot
+be reloaded while refunds exist, which is intended.
 
 ## API
 
@@ -311,8 +311,9 @@ still enforced against those values, so the guardrails can be tested.
   delivered with no date).
 - Grant tests connect as `ops_agent` and `ops_operator` and expect permission errors.
 - Constraint tests insert, as `ops_agent`, a refund with a null `case_id` or
-  `order_id`, a part with a null `refund_id` or `order_id`, an `order_id` other than its
-  case's, and a part above what was paid, and expect each to fail.
+  `order_id`, a part with a null in any key column (`refund_id`, `order_id`,
+  `order_item_id`, `part`), an `order_id` other than its case's, and a part above what
+  was paid, and expect each to fail.
 - Race tests need two connections that both commit, so they run against a scratch
   database that is truncated afterwards. Transaction A inserts and holds the lock, B is
   shown to be waiting in `pg_locks`, A commits, and B fails. An insert under
