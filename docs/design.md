@@ -187,8 +187,9 @@ money request is refunded or escalated. A wrong refusal costs more than an escal
 on a card order it can come back as a chargeback, and a customer refused by an
 automated decision has the right under LGPD Art. 20 to request a review of it. The
 reply-only templates say how to ask, and the rule that fired is on the case event,
-which is what that review needs. A wrong extraction (`wants_refund` missed) can still
-produce a reply-only answer; the eval counts those as under-refunds.
+which is what that review needs. A wrong extraction (for example `wants_refund`
+missed) can still produce a reply-only answer; the eval counts those as under-refunds
+or missed escalations.
 
 ### States
 
