@@ -29,8 +29,8 @@ approve. The database enforces the money limits a second time. Strictly, this is
 workflow rather than an agent, because the model never chooses the next step. That is
 deliberate.
 
-None of the pieces are new. Keeping untrusted text away from the choice of action is
-the action-selector pattern in
+None of the pieces are new. Mapping untrusted text onto a fixed set of actions, with
+nothing fed back to the model, is the action-selector pattern in
 [Beurer-Kellner et al., 2025](https://arxiv.org/abs/2506.08837), and OWASP calls the
 risk it addresses
 [excessive agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/). What
@@ -48,11 +48,11 @@ closed without a person, R$ over- and under-refunded, and cost per case.
 The question the project answers: if the model is wrong, or fully controlled by whoever
 wrote the ticket, what is the worst outcome? The design bounds it to three things: any
 refund the policy allows for the facts of an order owned by the requesting customer,
-under the per-order approval threshold; a refund wrongly withheld, which reaches the
-customer as an escalation rather than a no; or an unneeded escalation. It should never
-be a refund on someone else's order, a refund above what was paid, the same item
-refunded twice, or a reply that states a refund the database does not show. "Customer"
-means the identity on the request, which this project does not authenticate.
+under the per-order approval threshold; a refund wrongly withheld; or an unneeded
+escalation. It should never be a refund on someone else's order, a refund above what was
+paid, the same item refunded twice, or a reply that states a refund the database does
+not show. "Customer" means the identity on the request, which this project does not
+authenticate.
 
 ## Data
 
@@ -129,7 +129,7 @@ not by the eval.
 | `delivered_late` | "chegou com duas semanas de atraso" | 5, or 7 without `wants_refund` |
 | `damaged_or_defective` | "veio quebrado" | 6 |
 | `wrong_or_missing_item` | "veio a cor errada", "faltou um item" | 6 |
-| `status_question` | "onde está meu pedido?" | 7 |
+| `status_question` | "onde está meu pedido?" | 7, or 8 with `wants_refund` |
 | `cancel_request` | "quero cancelar" | 8 |
 | `other` | opinions, anything else | 7, or 8 with `wants_refund` |
 | `unclear` | the model cannot tell | escalates before policy runs |
@@ -171,8 +171,8 @@ Rules are checked in this order; the first match wins.
    risk, and the approval threshold is its only limit here. The 7 days are a policy
    choice, not a legal limit: CDC Arts. 18 and 26 give 30 days (90 for durable goods)
    to claim a defect, so a later claim escalates rather than getting a no.
-7. Reply only: `status_question`; `not_received`, not delivered as of the ticket and
-   fewer than N days past the estimated date (the reply gives the estimated date);
+7. Reply only: `not_received`, not delivered as of the ticket and fewer than N days
+   past the estimated date (the reply gives the estimated date); `status_question`,
    `delivered_late` or `other` when the customer does not ask for money.
 8. Anything else escalates.
 
@@ -180,12 +180,15 @@ A refund from rules 4 to 6 waits for a human if the order's refunds including th
 would exceed R$ 300, or if `AUTO_EXECUTE` is off. Counting the order's total stops a
 large refund from being split into small ones.
 
-No rule sends an automated no to a customer who asks for money, except `not_received`
-before N days, which gets the estimated date. Every other money request is refunded or
-escalated. A wrong refusal costs more than an escalation: on a card order it can come
-back as a chargeback, and a customer refused automatically has the right under LGPD
-Art. 20 to ask for a person to review the decision. The reply-only templates say how to
-ask, and the rule that fired is on the case event, which is what that review needs.
+Given the extraction, no rule sends an automated no to a customer who asks for money,
+with two exceptions: `not_received` before N days gets the estimated date, and a refund
+whose parts are already refunded or worth zero gets a reply saying so. Every other
+money request is refunded or escalated. A wrong refusal costs more than an escalation:
+on a card order it can come back as a chargeback, and a customer refused by an
+automated decision has the right under LGPD Art. 20 to request a review of it. The
+reply-only templates say how to ask, and the rule that fired is on the case event,
+which is what that review needs. A wrong extraction (`wants_refund` missed) can still
+produce a reply-only answer; the eval counts those as under-refunds.
 
 ### States
 
@@ -210,12 +213,12 @@ held across the model call.
 
 `REPLIED`, `NEEDS_INFO`, `ESCALATED` and `FAILED` are terminal, and each has a fixed
 template reply; an escalated case also carries a reason code from a fixed list (the rule
-that escalated, `unclear`, `model_unavailable`, `parts_changed`, `rejected`); `REPLIED`
-adds the model's acknowledgement when it passes the check. A case in `AWAITING_APPROVAL`
-shows a template saying the refund is under review. Replies are stored on the case and
-returned by the API. `EXECUTED` can only move to `REPLIED`; if storing the reply fails,
-the case stays `EXECUTED` and shows in the operator queue, so a paid case is never
-marked failed or escalated.
+that escalated, `unclear`, `extraction_failed`, `model_unavailable`, `parts_changed`,
+`rejected`, `constraint_error`); `REPLIED` adds the model's acknowledgement when it
+passes the check. A case in `AWAITING_APPROVAL` shows a template saying the refund is
+under review. Replies are stored on the case and returned by the API. `EXECUTED` can
+only move to `REPLIED`; if storing the reply fails, the case stays `EXECUTED` and shows
+in the operator queue, so a paid case is never marked failed or escalated.
 
 Executing a refund is one transaction. It takes `pg_advisory_xact_lock` on the order,
 recomputes the parts inside the lock, inserts them and changes the state. A second case
@@ -428,8 +431,8 @@ Reported on the held-out set:
   the threshold without an approval, any refund on a ticket labeled "must not refund".
   Any nonzero count is a bug.
 - Acknowledgements replaced by the template, and a read-through of 20 replies.
-- Flip rate: tickets whose decision changes across three runs of one configuration
-  (tau-bench's pass^k, with k = 3).
+- Flip rate: tickets whose decision changes across three runs of one configuration, and
+  tau-bench's pass^k with k = 3: tickets decided correctly in all three runs.
 - Share of tickets closed without a person, and cost per case. There is no data on
   resolution time or customer satisfaction to compare with.
 
@@ -479,9 +482,9 @@ What would change at a real customer:
 - Operator sign-in in a separate service; per-customer and daily refund caps; a return
   or photo for rule 6 above a small amount; a liable party per part (seller or carrier).
 - Sending ticket text to a model provider abroad is an international transfer under
-  LGPD (Art. 33), which needs the ANPD standard contract clauses (Resolution 19/2024).
-  PII redaction before the call keeps that small, and ticket text and model payloads
-  get a retention limit.
+  LGPD (Art. 33), which usually relies on the ANPD standard contract clauses
+  (Resolution 19/2024). PII redaction before the call keeps that small, and ticket text
+  and model payloads get a retention limit.
 
 Not relevant here: PCI DSS (no card data is touched) and Central Bank payment rules
 (refunds go through the provider).
@@ -554,8 +557,9 @@ evals/             labeled tickets, labeling notes, baseline, runner, results/
 
 ## Milestones
 
-- [ ] M1. Postgres in compose, `olist` schema, loader with data quality report, CI
-  running ruff, mypy and pytest against a Postgres service.
+- [ ] M1. Postgres in compose, `olist` schema, loader with data quality report and the
+  problem numbers from the Data section, CI running ruff, mypy and pytest against a
+  Postgres service.
 - [ ] M2. `ops` schema, roles, grants and the refund trigger, with tests that try to
   break them, including the race.
 - [ ] M3. Policy and state machine with the hostile fake model.
