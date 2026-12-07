@@ -1,7 +1,7 @@
 [project]
 name = "opsagent"
 version = "0.1.0"
-description = "Support agent on the Olist dataset where the model proposes and code decides."
+description = "Support agent on the Olist dataset where the model extracts and code decides."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
