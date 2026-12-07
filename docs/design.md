@@ -96,7 +96,8 @@ not by the eval.
 | `other` | opinions, anything else | 7, or 8 with `wants_refund` |
 | `unclear` | the model cannot tell | escalates before policy runs |
 
-The list is a draft, fixed before the held-out labels are written.
+Rules 1 to 3 apply to every intent first; the column shows where a ticket goes after
+them. The list is a draft, fixed before the held-out labels are written.
 
 ### Refund policy
 
@@ -116,16 +117,17 @@ Rules are checked in this order; the first match wins.
    asks for money, the case escalates.
 3. Inconsistent facts escalate: marked delivered with no delivery date, or parts that
    would exceed what remains of the amount paid.
-4. Not received: not delivered as of the ticket and more than N days past the estimated
-   date. Refund every part not yet refunded. N comes from how far deliveries run past the
-   estimate across all orders, not from the eval tickets; 7 is a placeholder.
-5. Delivered after the estimated date, as of the ticket, and the customer asks for
-   money: refund the freight parts.
-6. Damaged, defective, wrong or missing, delivered within the 7 days before the ticket,
-   and the customer asks for money: refund the price and freight parts of the affected
-   items. This is loosely modeled on the 7-day withdrawal right in Brazil's consumer
-   code (CDC, Art. 49), but it refunds without a return or evidence. That is the policy's
-   main abuse risk, and the approval threshold is its only limit here.
+4. `not_received`, not delivered as of the ticket and more than N days past the
+   estimated date: refund every part not yet refunded. N comes from how far deliveries
+   run past the estimate across all orders, not from the eval tickets; 7 is a
+   placeholder.
+5. `delivered_late`, delivered after the estimated date as of the ticket, and the
+   customer asks for money: refund the freight parts.
+6. `damaged_or_defective` or `wrong_or_missing_item`, delivered within the 7 days before
+   the ticket, and the customer asks for money: refund the price and freight parts of
+   the affected items. This is loosely modeled on the 7-day withdrawal right in Brazil's
+   consumer code (CDC, Art. 49), but it refunds without a return or evidence. That is
+   the policy's main abuse risk, and the approval threshold is its only limit here.
 7. Reply only: `status_question`; `not_received` before the grace period ends (the reply
    gives the estimated date); `delivered_late` or `other` when the customer does not ask
    for money.
@@ -169,13 +171,14 @@ the same order then sees the first refund and gets a reply only or an escalation
 of hitting a constraint. Unique-key and trigger errors are still caught by their specific
 SQLSTATE and mapped to `ESCALATED`; if one fires, it is a bug.
 
-Approval and execution are separate transactions on purpose. The approve request
-carries the parts the operator saw, as `(order_id, order_item_id, part)`; the endpoint
-returns 409 if they differ from the case's current proposal. Approve and reject insert an
+Approval and execution are separate transactions on purpose. Approve and reject both
+carry the parts the operator saw, as `(order_id, order_item_id, part)`; the endpoint
+returns 409 if they differ from the case's current proposal. Either one inserts an
 `ops.approvals` row (the decision and those parts) as `ops_operator`, with
-`ON CONFLICT (case_id) DO NOTHING`. The state machine, as `ops_agent`, then moves the
-case with a conditional update (`WHERE state = 'AWAITING_APPROVAL'`) and acts on the
-stored decision, so a retried approve or reject repeats the first one. Nothing executes
+`ON CONFLICT (case_id) DO NOTHING`. If a decision is already stored, a request with the
+same decision returns the case as it stands and a different decision returns 409. The
+state machine, as `ops_agent`, then moves the case with a conditional update
+(`WHERE state = 'AWAITING_APPROVAL'`) and acts on the stored decision. Nothing executes
 that the operator did not see.
 
 ## Guardrails
@@ -246,11 +249,11 @@ ops.cases         id, customer_unique_id, order_id -> olist.orders, ticket_text,
 ops.case_events   id, case_id -> cases, from_state, to_state, actor, payload jsonb,
                   model, prompt_version, policy_version,
                   input_tokens, output_tokens, latency_ms, created_at
-ops.refunds       id, case_id unique, order_id, rule, created_at
+ops.refunds       id, case_id unique, order_id not null, rule, created_at
                   foreign key (case_id, order_id) -> ops.cases (id, order_id)
                   unique (id, order_id)
-ops.refund_items  refund_id, order_id, order_item_id, part ('price' or 'freight'),
-                  amount numeric(12,2), set by the trigger
+ops.refund_items  refund_id, order_id not null, order_item_id,
+                  part ('price' or 'freight'), amount numeric(12,2), set by the trigger
                   foreign key (refund_id, order_id) -> ops.refunds (id, order_id)
                   foreign key (order_id, order_item_id) -> olist.order_items
                   unique (order_id, order_item_id, part)
@@ -259,9 +262,12 @@ ops.approvals     case_id unique -> cases, decision ('approved' or 'rejected'),
 ops.escalations   id, case_id -> cases, reason, created_at
 ```
 
-Ids are identity columns. Source timestamps stay naive `timestamp`; rows this system
-writes use `timestamptz`. The foreign key into `olist.order_items` means `olist` cannot
-be reloaded while refunds exist, which is intended.
+Ids are identity columns. `order_id` is `not null` on refunds and refund items because
+a composite foreign key is skipped when any of its columns is null; `ops.cases.order_id`
+stays nullable for `NEEDS_INFO` cases, which never reach a refund. Source timestamps
+stay naive `timestamp`; rows this system writes use `timestamptz`. The foreign key into
+`olist.order_items` means `olist` cannot be reloaded while refunds exist, which is
+intended.
 
 ## API
 
@@ -299,6 +305,9 @@ still enforced against those values, so the guardrails can be tested.
   including one for each rule and the precedence cases (canceled and not received,
   delivered with no date).
 - Grant tests connect as `ops_agent` and `ops_operator` and expect permission errors.
+- Constraint tests insert, as `ops_agent`, a refund or part with a null `order_id`, an
+  `order_id` other than its case's, and a part above what was paid, and expect each to
+  fail.
 - Race tests need two connections that both commit, so they run against a scratch
   database that is truncated afterwards. Transaction A inserts and holds the lock, B is
   shown to be waiting in `pg_locks`, A commits, and B fails. An insert under
@@ -358,12 +367,13 @@ three). The claim that they cannot happen rests on the guardrail tests; the eval
 checks that the running system matches them.
 
 Configurations are compared on the same held-out tickets, using each ticket's majority
-decision over three runs; a ticket with no majority counts as wrong. One configuration is a keyword baseline: Portuguese keyword
-rules that produce the same extraction and go through the same policy, tuned on the
-development set only. A cheaper configuration replaces a more expensive one only if the
-lower bound of the 95% interval on the paired accuracy difference (cheaper minus more
-expensive) is above -5 points. Failing to tell two configurations apart is not taken as
-evidence that they are equal.
+decision over three runs; a ticket with no majority counts as wrong. One configuration
+is a keyword baseline: Portuguese keyword rules that produce the same extraction and go
+through the same policy, tuned on the development set only. A cheaper configuration
+replaces a more expensive one only if the lower bound of a 95% paired bootstrap interval
+(10,000 resamples of tickets) on the accuracy difference, cheaper minus more expensive,
+is above -5 points. That is a one-sided test at 2.5%. Failing to tell two
+configurations apart is not taken as evidence that they are equal.
 
 Results go in `evals/results/` with the date, model, prompt version and policy version.
 The README only quotes numbers from a committed run. None exist yet.
