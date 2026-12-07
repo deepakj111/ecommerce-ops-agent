@@ -1,8 +1,8 @@
 # ecommerce-ops-agent
 
-A support agent for an e-commerce store that reads tickets and can issue refunds. It is
-designed so that a wrong or manipulated model cannot refund the wrong order, refund more
-than was paid, or tell a customer about a refund that never happened. The model
+A support agent for an e-commerce store that reads tickets and can issue refunds. The
+goal is that a wrong or manipulated model cannot refund the wrong order, refund more than
+was paid, or send a reply claiming a refund the database does not show. The model
 proposes; plain Python and Postgres decide what runs.
 
 It runs on the [Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)
@@ -20,9 +20,9 @@ milestone 1; until then this is the planned sequence.
 docker compose up -d db
 uv sync
 cp .env.example .env
-uv run python scripts/migrate.py
-uv run python scripts/load_olist.py data/raw
-uv run pytest
+uv run --env-file .env python scripts/migrate.py
+uv run --env-file .env python scripts/load_olist.py data/raw
+uv run --env-file .env pytest
 ```
 
 ## Data license
