@@ -1,10 +1,10 @@
 # ecommerce-ops-agent
 
 A support agent for an e-commerce store that reads tickets and can issue refunds. The
-model only extracts what the customer is asking for; plain Python decides the action and
-amount, and Postgres enforces the limits again. The goal is that a wrong or manipulated
-model cannot refund someone else's order, refund more than was paid, or refund the same
-item twice.
+model extracts what the customer is asking for and writes one sentence of the reply;
+plain Python decides the action and amount, and Postgres enforces the limits again. The
+goal is that a wrong or manipulated model cannot refund someone else's order, refund
+more than was paid, or refund the same item twice.
 
 It runs on the [Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)
 dataset (about 100k real Brazilian orders, 2016 to 2018) loaded into PostgreSQL 16.

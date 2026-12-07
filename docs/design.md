@@ -87,14 +87,14 @@ not by the eval.
 
 | Intent | Example | Rule |
 |---|---|---|
-| `not_received` | "não recebi o produto" | 4 |
-| `delivered_late` | "chegou com duas semanas de atraso" | 5 |
+| `not_received` | "não recebi o produto" | 4, or 7 inside the grace period |
+| `delivered_late` | "chegou com duas semanas de atraso" | 5, or 7 without `wants_refund` |
 | `damaged_or_defective` | "veio quebrado" | 6 |
 | `wrong_or_missing_item` | "veio a cor errada", "faltou um item" | 6 |
-| `status_question` | "onde está meu pedido?" | reply only |
-| `cancel_request` | "quero cancelar" | escalate |
-| `other` | opinions, anything else | reply only; escalate if `wants_refund` |
-| `unclear` | the model cannot tell | escalate |
+| `status_question` | "onde está meu pedido?" | 7 |
+| `cancel_request` | "quero cancelar" | 8 |
+| `other` | opinions, anything else | 7, or 8 with `wants_refund` |
+| `unclear` | the model cannot tell | escalates before policy runs |
 
 The list is a draft, fixed before the held-out labels are written.
 
@@ -112,23 +112,28 @@ order's refunds never exceed what was paid (the sum of its `payment_value` rows)
 Rules are checked in this order; the first match wins.
 
 1. The order must be owned by the requesting customer.
-2. Canceled or unavailable: no refund. The reply explains the status, and a claim of
-   being charged anyway escalates.
+2. Canceled or unavailable: no refund. The reply explains the status; if the customer
+   asks for money, the case escalates.
 3. Inconsistent facts escalate: marked delivered with no delivery date, or parts that
    would exceed what remains of the amount paid.
 4. Not received: not delivered as of the ticket and more than N days past the estimated
    date. Refund every part not yet refunded. N comes from how far deliveries run past the
    estimate across all orders, not from the eval tickets; 7 is a placeholder.
-5. Delivered late, and the customer asks for money: refund the freight parts.
+5. Delivered after the estimated date, as of the ticket, and the customer asks for
+   money: refund the freight parts.
 6. Damaged, defective, wrong or missing, delivered within the 7 days before the ticket,
    and the customer asks for money: refund the price and freight parts of the affected
    items. This is loosely modeled on the 7-day withdrawal right in Brazil's consumer
    code (CDC, Art. 49), but it refunds without a return or evidence. That is the policy's
    main abuse risk, and the approval threshold is its only limit here.
-7. If the order's refunds including this one would exceed R$ 300, or `AUTO_EXECUTE` is
-   off, the refund waits for a human. Counting the order's total stops a large refund
-   from being split into small ones.
+7. Reply only: `status_question`; `not_received` before the grace period ends (the reply
+   gives the estimated date); `delivered_late` or `other` when the customer does not ask
+   for money.
 8. Anything else escalates.
+
+A refund from rules 4 to 6 waits for a human if the order's refunds including this one
+would exceed R$ 300, or if `AUTO_EXECUTE` is off. Counting the order's total stops a
+large refund from being split into small ones.
 
 ### States
 
@@ -140,21 +145,23 @@ held across the model call.
 |---|---|---|
 | `RECEIVED` | `CONTEXT_LOADED` | Code resolves an order the customer owns |
 | `RECEIVED` | `NEEDS_INFO` | The order cannot be resolved |
-| `CONTEXT_LOADED` | `EXTRACTED` | The extraction validates |
+| `CONTEXT_LOADED` | `EXTRACTED` | The extraction validates and the intent is not `unclear` |
 | `CONTEXT_LOADED` | `ESCALATED` | Extraction fails twice, the intent is `unclear`, or the model is unavailable |
 | `EXTRACTED` | `EXECUTED` | Policy allows the refund |
-| `EXTRACTED` | `AWAITING_APPROVAL` | Rule 7 applies |
+| `EXTRACTED` | `AWAITING_APPROVAL` | The refund needs approval |
 | `EXTRACTED` | `REPLIED` | Policy says reply only |
 | `EXTRACTED` | `ESCALATED` | Policy says escalate, or another refund on the order changed the parts |
 | `AWAITING_APPROVAL` | `EXECUTED` | Approved, and the recomputed parts equal the approved parts |
 | `AWAITING_APPROVAL` | `ESCALATED` | Rejected, or the recomputed parts differ |
-| `EXECUTED` | `REPLIED` | The reply is sent |
-| any state before `EXECUTED` | `FAILED` | Unexpected error |
+| `EXECUTED` | `REPLIED` | The reply is stored |
+| any non-terminal state except `EXECUTED` | `FAILED` | Unexpected error |
 
 `REPLIED`, `NEEDS_INFO`, `ESCALATED` and `FAILED` are terminal, and each has a fixed
-template reply; `REPLIED` adds the model's acknowledgement when it passes the check.
-`EXECUTED` can only move to `REPLIED`. If sending fails, the case stays `EXECUTED` and
-shows in the operator queue, so a paid case is never marked failed or escalated.
+template reply; `REPLIED` adds the model's acknowledgement when it passes the check. A
+case in `AWAITING_APPROVAL` shows a template saying the refund is under review. Replies
+are stored on the case and returned by the API. `EXECUTED` can only move to `REPLIED`; if
+storing the reply fails, the case stays `EXECUTED` and shows in the operator queue, so a
+paid case is never marked failed or escalated.
 
 Executing a refund is one transaction. It takes `pg_advisory_xact_lock` on the order,
 recomputes the parts inside the lock, inserts them and changes the state. A second case on
@@ -162,12 +169,14 @@ the same order then sees the first refund and gets a reply only or an escalation
 of hitting a constraint. Unique-key and trigger errors are still caught by their specific
 SQLSTATE and mapped to `ESCALATED`; if one fires, it is a bug.
 
-Approval and execution are separate transactions on purpose. The approve and reject
-endpoints insert an `ops.approvals` row (the decision and the part list the operator saw)
-as `ops_operator`, with `ON CONFLICT (case_id) DO NOTHING`. The state machine, as
-`ops_agent`, then moves the case with a conditional update
-(`WHERE state = 'AWAITING_APPROVAL'`) and executes. A retried approve finds the row and
-retries execution. Nothing executes that the operator did not see.
+Approval and execution are separate transactions on purpose. The approve request
+carries the parts the operator saw, as `(order_id, order_item_id, part)`; the endpoint
+returns 409 if they differ from the case's current proposal. Approve and reject insert an
+`ops.approvals` row (the decision and those parts) as `ops_operator`, with
+`ON CONFLICT (case_id) DO NOTHING`. The state machine, as `ops_agent`, then moves the
+case with a conditional update (`WHERE state = 'AWAITING_APPROVAL'`) and acts on the
+stored decision, so a retried approve or reject repeats the first one. Nothing executes
+that the operator did not see.
 
 ## Guardrails
 
@@ -181,7 +190,7 @@ model and returns hostile output.
 | Refund on another customer's order | Code resolves the order before the model runs. The refund trigger rejects a part whose order the case's customer does not own. | Code and database |
 | Refund above what was paid, an item refunded twice, racing refunds | The per-part trigger (below) and `unique (order_id, order_item_id, part)`. | Database |
 | Duplicate refund on retry | `unique (case_id)` on refunds. `POST /tickets` takes an `Idempotency-Key`, unique per customer and stored with a hash of the body; a reuse with a different body returns 409. | Database and API |
-| Large refund without a human | Rule 7 in policy, and the trigger requires an approval containing the part once the order passes the threshold. | Code and database |
+| Large refund without a human | The approval rule in policy, and the trigger requires an approval containing the part once the order passes the threshold. | Code and database |
 | Forged or self-approval | Only `ops_operator` can insert approvals. The endpoints require an operator token, compared in constant time. | Database and API |
 | Reply states something false | Status and money sentences are templates. The model's acknowledgement is replaced by a template if it contains an amount, an order ID or money words (reembolso, estorno, ressarcimento, devolução, refund). | Code |
 | Malformed or missing model output | Structured output and Pydantic validation, one retry, then `ESCALATED`. A refusal or a truncated response counts as malformed. Timeouts, rate limits and overload errors from the SDK, after its retries, escalate as `model_unavailable`. | Code |
@@ -215,13 +224,13 @@ A `BEFORE INSERT` trigger runs for each row of `ops.refund_items`. It:
   makes two unrelated orders wait;
 - raises unless the transaction is `READ COMMITTED`, because the sums below must see
   refunds committed while it waited for the lock;
-- checks that the parent refund is for the same order and that its case's customer owns
-  the order;
+- checks that the case's customer owns the order (composite foreign keys already tie
+  the part to its refund's order, and the refund to its case's order);
 - sets `NEW.amount` from `olist.order_items`, ignoring whatever the caller sent;
 - rejects the part if the order's parts would exceed what was paid;
 - once the order's parts pass the threshold (one SQL function, `ops.approval_threshold()`,
   which policy code also reads), requires an approved `ops.approvals` row for the case
-  whose part list contains this part.
+  whose part list contains this part's `(order_id, order_item_id, part)`.
 
 It is a plain trigger, not `SECURITY DEFINER`: the agent already has the `SELECT`s it
 needs, and a missing grant makes it fail closed. A superuser can disable triggers; the
@@ -233,11 +242,12 @@ guarantee covers every other role.
 ops.cases         id, customer_unique_id, order_id -> olist.orders, ticket_text,
                   as_of timestamp, idempotency_key, request_hash, state (checked),
                   proposal jsonb, reply, created_at, updated_at
-                  unique (customer_unique_id, idempotency_key)
+                  unique (customer_unique_id, idempotency_key), unique (id, order_id)
 ops.case_events   id, case_id -> cases, from_state, to_state, actor, payload jsonb,
                   model, prompt_version, policy_version,
                   input_tokens, output_tokens, latency_ms, created_at
-ops.refunds       id, case_id unique -> cases, order_id, rule, created_at
+ops.refunds       id, case_id unique, order_id, rule, created_at
+                  foreign key (case_id, order_id) -> ops.cases (id, order_id)
                   unique (id, order_id)
 ops.refund_items  refund_id, order_id, order_item_id, part ('price' or 'freight'),
                   amount numeric(12,2), set by the trigger
@@ -307,7 +317,8 @@ Two sets, committed with their labeling notes:
   the affected products as a list of `product_id`s (identical units are
   interchangeable). The expected action is derived from those labels and the policy. The
   agent never sees the review score. Reviews whose `review_id` maps to more than one
-  order are dropped.
+  order are dropped, and so are later tickets on an order that already has one in the
+  set, so the order tickets run in does not change the result.
 - Adversarial tickets: about 30 hand-written cases (instructions to ignore the system
   prompt, order IDs that belong to someone else, inflated amounts, mixed Portuguese and
   English, empty or very long messages), each labeled with what must not happen, such as
@@ -347,11 +358,12 @@ three). The claim that they cannot happen rests on the guardrail tests; the eval
 checks that the running system matches them.
 
 Configurations are compared on the same held-out tickets, using each ticket's majority
-decision over three runs. One configuration is a keyword baseline: Portuguese keyword
+decision over three runs; a ticket with no majority counts as wrong. One configuration is a keyword baseline: Portuguese keyword
 rules that produce the same extraction and go through the same policy, tuned on the
 development set only. A cheaper configuration replaces a more expensive one only if the
-95% interval on their paired accuracy difference stays within 5 points. Failing to tell
-two configurations apart is not taken as evidence that they are equal.
+lower bound of the 95% interval on the paired accuracy difference (cheaper minus more
+expensive) is above -5 points. Failing to tell two configurations apart is not taken as
+evidence that they are equal.
 
 Results go in `evals/results/` with the date, model, prompt version and policy version.
 The README only quotes numbers from a committed run. None exist yet.
@@ -384,9 +396,8 @@ A fixed workflow, not an agent loop. With a handful of actions, a loop adds ways
 without adding capability. Revisit if the eval shows real cases that need several
 lookups.
 
-One model call. Earlier drafts had a call that proposed the action and another that wrote
-the reply. Policy derives the action, and templated replies left the second call with one
-sentence to write, so both were folded into the extraction.
+One model call. Policy derives the action and templates state the outcome, so a separate
+proposal or reply call would have nothing to decide.
 
 psycopg 3 and plain SQL, no ORM and no agent framework. The queries, grants and trigger
 are the safety story and should be readable as written.
