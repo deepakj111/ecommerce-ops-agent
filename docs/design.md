@@ -12,16 +12,16 @@ write SQL directly.
 This project sits between those. The model reads a ticket and returns a typed extraction
 of what the customer is asking for. Ordinary code decides what happens next: which
 action, how much, whether a human has to approve. The database enforces the money limits
-a second time. Strictly, this is a workflow rather than an agent, because the model never
-chooses the next step. That is deliberate.
+a second time. Strictly, this is a workflow rather than an agent, because the model
+never chooses the next step. That is deliberate.
 
 The question the project answers: if the model is wrong, or fully controlled by whoever
 wrote the ticket, what is the worst outcome? The design bounds it to three things: any
 refund the policy allows for the facts of an order owned by the requesting customer,
 under the per-order approval threshold; a refund wrongly withheld; or an unneeded
 escalation. It should never be a refund on someone else's order, a refund above what was
-paid, the same item refunded twice, or a reply that states a refund the database does not
-show. "Customer" means the identity on the request, which this project does not
+paid, the same item refunded twice, or a reply that states a refund the database does
+not show. "Customer" means the identity on the request, which this project does not
 authenticate.
 
 ## Data
@@ -42,8 +42,8 @@ Three details shape the design:
   com defeito"). Each one is tied to a real order, so it works as a realistic inbound
   ticket with the real order facts attached. These become the eval set.
 - Olist has no product names. Per item, the model sees category, price, freight and
-  seller, and several units of one product appear as repeated item rows. Most orders have
-  a single product.
+  seller, and several units of one product appear as repeated item rows. Most orders
+  have a single product.
 - The data stops in 2018, so "now" has to be chosen. Each case is evaluated as of the
   moment its ticket was written: `review_answer_timestamp` for tickets built from
   reviews (`review_creation_date` is when Olist sent the survey), and a configured
@@ -68,8 +68,8 @@ Code resolves the order before the model runs. A customer owns an order when the
 `customer_id` for every order, so ownership is always checked on `customer_unique_id`.
 
 1. The `order_id` on the request, if the customer owns it.
-2. An order ID found in the text by a regex, if the customer owns it and placed it before
-   the ticket.
+2. An order ID found in the text by a regex, if the customer owns it and placed it
+   before the ticket.
 3. The customer's only order placed before the ticket.
 
 Otherwise the case goes to `NEEDS_INFO`. An order the customer does not own is never
@@ -119,7 +119,7 @@ Rules are checked in this order; the first match wins.
    asks for money, the case escalates.
 3. Inconsistent facts escalate: marked delivered with no delivery date, or parts that
    would exceed what remains of the amount paid.
-4. `not_received`, not delivered as of the ticket and more than N days past the
+4. `not_received`, not delivered as of the ticket and N or more days past the
    estimated date: refund every part not yet refunded. N comes from how far deliveries
    run past the estimate across all orders, not from the eval tickets; 7 is a
    placeholder.
@@ -130,9 +130,9 @@ Rules are checked in this order; the first match wins.
    the affected items. This is loosely modeled on the 7-day withdrawal right in Brazil's
    consumer code (CDC, Art. 49), but it refunds without a return or evidence. That is
    the policy's main abuse risk, and the approval threshold is its only limit here.
-7. Reply only: `status_question`; `not_received` on an order not yet delivered, before
-   the grace period ends (the reply gives the estimated date); `delivered_late` or
-   `other` when the customer does not ask for money.
+7. Reply only: `status_question`; `not_received`, not delivered as of the ticket and
+   fewer than N days past the estimated date (the reply gives the estimated date);
+   `delivered_late` or `other` when the customer does not ask for money.
 8. Anything else escalates.
 
 A refund from rules 4 to 6 waits for a human if the order's refunds including this one
@@ -163,26 +163,32 @@ held across the model call.
 `REPLIED`, `NEEDS_INFO`, `ESCALATED` and `FAILED` are terminal, and each has a fixed
 template reply; `REPLIED` adds the model's acknowledgement when it passes the check. A
 case in `AWAITING_APPROVAL` shows a template saying the refund is under review. Replies
-are stored on the case and returned by the API. `EXECUTED` can only move to `REPLIED`; if
-storing the reply fails, the case stays `EXECUTED` and shows in the operator queue, so a
-paid case is never marked failed or escalated.
+are stored on the case and returned by the API. `EXECUTED` can only move to `REPLIED`;
+if storing the reply fails, the case stays `EXECUTED` and shows in the operator queue,
+so a paid case is never marked failed or escalated.
 
 Executing a refund is one transaction. It takes `pg_advisory_xact_lock` on the order,
-recomputes the parts inside the lock, inserts them and changes the state. A second case on
-the same order then sees the first refund and gets a reply only or an escalation, instead
-of hitting a constraint. Unique-key and trigger errors are still caught by their specific
-SQLSTATE and mapped to `ESCALATED`; if one fires, it is a bug.
+recomputes the parts inside the lock, inserts them and changes the state. A second case
+on the same order then sees the first refund and gets a reply only or an escalation,
+instead of hitting a constraint. Unique-key and trigger errors are still caught by their
+specific SQLSTATE and mapped to `ESCALATED`; if one fires, it is a bug.
 
 Approval and execution are separate transactions on purpose. Approve and reject both
-carry the parts the operator saw, as `(order_id, order_item_id, part)`. The endpoint
-returns 409 unless the case is `AWAITING_APPROVAL` and the parts equal its current
-proposal. Either one inserts an `ops.approvals` row (the decision and those parts) as
-`ops_operator`, with `ON CONFLICT (case_id) DO NOTHING`. Once a decision is stored, a
-request is compared with it instead, and anything other than the same decision and
-parts returns 409. In both cases the state machine, as `ops_agent`, then moves the case
-with a conditional update (`WHERE state = 'AWAITING_APPROVAL'`) and acts on the stored
-decision, so a repeat after a crash finishes the move and otherwise changes nothing.
-Nothing executes that the operator did not see.
+carry the parts the operator saw, as `(order_id, order_item_id, part)`, and run in this
+order:
+
+1. If no decision is stored yet, return 409 unless the case is `AWAITING_APPROVAL` and
+   the parts equal its current proposal.
+2. As `ops_operator`, insert an `ops.approvals` row (the decision and those parts) with
+   `ON CONFLICT (case_id) DO NOTHING`, then read the stored row back. If its decision or
+   parts differ from the request, another request decided first: return 409.
+3. As `ops_agent`, move the case with a conditional update
+   (`WHERE state = 'AWAITING_APPROVAL'`), act on the stored decision, and return the
+   case as it stands.
+
+A repeat of the same request after a crash finishes the move; after success it changes
+nothing. When an approve and a reject race, one gets 409. Nothing executes that the
+operator did not see.
 
 ## Guardrails
 
@@ -202,9 +208,9 @@ model and returns hostile output.
 | Malformed or missing model output | Structured output and Pydantic validation, one retry, then `ESCALATED`. A refusal or a truncated response counts as malformed. Timeouts, rate limits and overload errors from the SDK, after its retries, escalate as `model_unavailable`. | Code |
 | Agent writes source data or edits history | Grants (below). | Database |
 
-Smaller limits: customers see their case's state and reply, not the event history; ticket
-text is capped at 4,000 characters; the model call has a `max_tokens` limit; each role
-has a `statement_timeout` and `lock_timeout`. The model sees one owned order, so it
+Smaller limits: customers see their case's state and reply, not the event history;
+ticket text is capped at 4,000 characters; the model call has a `max_tokens` limit; each
+role has a `statement_timeout` and `lock_timeout`. The model sees one owned order, so it
 cannot leak other customers' data.
 
 Both database roles live in the same API process. The split protects against code paths
@@ -226,8 +232,8 @@ nothing, since an owner can get around its own grants:
 
 A `BEFORE INSERT` trigger runs for each row of `ops.refund_items`. It:
 
-- takes `pg_advisory_xact_lock(hashtextextended(NEW.order_id, 0))`; a hash collision only
-  makes two unrelated orders wait;
+- takes `pg_advisory_xact_lock(hashtextextended(NEW.order_id, 0))`; a hash collision
+  only makes two unrelated orders wait;
 - raises unless the transaction is `READ COMMITTED`, because the sums below must see
   refunds committed while it waited for the lock;
 - finds the case through the part's refund and raises if there is none, since a
@@ -236,9 +242,10 @@ A `BEFORE INSERT` trigger runs for each row of `ops.refund_items`. It:
   the part to its refund's order, and the refund to its case's order);
 - sets `NEW.amount` from `olist.order_items`, ignoring whatever the caller sent;
 - rejects the part if the order's parts would exceed what was paid;
-- once the order's parts pass the threshold (one SQL function, `ops.approval_threshold()`,
-  which policy code also reads), requires an approved `ops.approvals` row for the case
-  whose part list contains this part's `(order_id, order_item_id, part)`.
+- once the order's parts pass the threshold (one SQL function,
+  `ops.approval_threshold()`, which policy code also reads), requires an approved
+  `ops.approvals` row for the case whose part list contains this part's
+  `(order_id, order_item_id, part)`.
 
 It is a plain trigger, not `SECURITY DEFINER`: the agent already has the `SELECT`s it
 needs, and a missing grant makes it fail closed. A superuser can disable triggers; the
